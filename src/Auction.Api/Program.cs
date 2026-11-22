@@ -1,16 +1,21 @@
-﻿var builder = WebApplication.CreateBuilder(args);
+﻿using Microsoft.AspNetCore.SignalR;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSignalR();
+
 var app = builder.Build();
 
 var now = DateTimeOffset.UtcNow;
 
-// Lưu trữ tạm trong bộ nhớ bằng List<T> theo phạm vi Chương 2
+// Lưu trữ tạm trong bộ nhớ và khóa đồng bộ (lock) theo kỹ thuật Chương 3
 var auctions = new List<AuctionDto>
 {
-    new(1, "Bàn phím cơ Custom", 1500000m, now.AddHours(-1), now.AddHours(2), true),
-    new(2, "Tai nghe chống ồn", 2200000m, now.AddMinutes(-30), now.AddHours(3), true)
+    new(1, "Bàn phím cơ Custom", 1500000m, null, now.AddHours(-1), now.AddHours(2), true),
+    new(2, "Tai nghe chống ồn", 2200000m, null, now.AddMinutes(-30), now.AddHours(3), true)
 };
 
 var bids = new List<BidDto>();
+var dataLock = new object();
 
 // Kiểm tra trạng thái hoạt động của dịch vụ
 app.MapGet("/", () => Results.Ok(new
@@ -20,15 +25,24 @@ app.MapGet("/", () => Results.Ok(new
 }));
 
 // 1. GET /auctions: Lấy danh sách phiên đấu giá
-app.MapGet("/auctions", () => Results.Ok(auctions));
+app.MapGet("/auctions", () =>
+{
+    lock (dataLock)
+    {
+        return Results.Ok(auctions.ToList());
+    }
+});
 
-// 2. GET /auctions/{id}: Tra cứu chi tiết một phiên đấu giá theo mã
+// 2. GET /auctions/{id}: Tra cứu chi tiết một phiên đấu giá
 app.MapGet("/auctions/{id:int}", (int id) =>
 {
-    var auction = auctions.FirstOrDefault(item => item.Id == id);
-    return auction is null
-        ? Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."))
-        : Results.Ok(auction);
+    lock (dataLock)
+    {
+        var auction = auctions.FirstOrDefault(item => item.Id == id);
+        return auction is null
+            ? Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."))
+            : Results.Ok(auction);
+    }
 });
 
 // 3. POST /auctions: Tạo phiên đấu giá mới
@@ -39,76 +53,129 @@ app.MapPost("/auctions", (CreateAuctionRequest request) =>
         return Results.BadRequest(new ApiError("INVALID_AUCTION", "Tên sản phẩm, giá khởi điểm hoặc thời lượng không hợp lệ."));
     }
 
-    var nextId = auctions.Count > 0 ? auctions.Max(a => a.Id) + 1 : 1;
-    var startTime = DateTimeOffset.UtcNow;
-    var auction = new AuctionDto(
-        Id: nextId,
-        ProductName: request.ProductName.Trim(),
-        CurrentPrice: request.StartingPrice,
-        StartTime: startTime,
-        EndTime: startTime.AddMinutes(request.DurationMinutes),
-        IsOpen: true);
+    AuctionDto auction;
+    lock (dataLock)
+    {
+        var nextId = auctions.Count > 0 ? auctions.Max(a => a.Id) + 1 : 1;
+        var startTime = DateTimeOffset.UtcNow;
+        auction = new AuctionDto(
+            Id: nextId,
+            ProductName: request.ProductName.Trim(),
+            CurrentPrice: request.StartingPrice,
+            CurrentBidder: null,
+            StartTime: startTime,
+            EndTime: startTime.AddMinutes(request.DurationMinutes),
+            IsOpen: true);
 
-    auctions.Add(auction);
+        auctions.Add(auction);
+    }
+
     return Results.Created($"/auctions/{auction.Id}", auction);
 });
 
-// 4. POST /auctions/{id}/bids: Gửi mức giá mới cho một phiên đấu giá (quan hệ cha-con)
-app.MapPost("/auctions/{id:int}/bids", (int id, CreateBidRequest request) =>
+// 4. POST /auctions/{id}/bids: Gửi mức giá mới qua REST API và đẩy cập nhật realtime qua SignalR
+app.MapPost("/auctions/{id:int}/bids", async (
+    int id,
+    CreateBidRequest request,
+    IHubContext<AuctionHub> hubContext) =>
 {
-    var auctionIndex = auctions.FindIndex(item => item.Id == id);
-    if (auctionIndex < 0)
+    BidDto bid;
+
+    lock (dataLock)
     {
-        return Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."));
+        var auctionIndex = auctions.FindIndex(item => item.Id == id);
+        if (auctionIndex < 0)
+        {
+            return Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."));
+        }
+
+        var auction = auctions[auctionIndex];
+        if (!auction.IsOpen || DateTimeOffset.UtcNow > auction.EndTime)
+        {
+            return Results.BadRequest(new ApiError("AUCTION_CLOSED", "Phiên đấu giá đã đóng."));
+        }
+
+        if (string.IsNullOrWhiteSpace(request.BidderName) || request.BidAmount <= auction.CurrentPrice)
+        {
+            return Results.BadRequest(new ApiError("INVALID_BID", "Thiếu tên người trả giá hoặc mức giá chưa cao hơn giá hiện tại."));
+        }
+
+        bid = new BidDto(
+            Id: Guid.NewGuid(),
+            AuctionId: id,
+            BidderName: request.BidderName.Trim(),
+            BidAmount: request.BidAmount,
+            Status: "accepted",
+            CreatedAt: DateTimeOffset.UtcNow);
+
+        bids.Add(bid);
+
+        // Cập nhật giá hiện tại và người trả giá dẫn đầu
+        auctions[auctionIndex] = auction with
+        {
+            CurrentPrice = bid.BidAmount,
+            CurrentBidder = bid.BidderName
+        };
     }
 
-    var auction = auctions[auctionIndex];
-    if (!auction.IsOpen || DateTimeOffset.UtcNow > auction.EndTime)
-    {
-        return Results.BadRequest(new ApiError("AUCTION_CLOSED", "Phiên đấu giá đã đóng."));
-    }
+    // Đẩy thông điệp BidAccepted theo thời gian thực tới nhóm máy khách đang theo dõi phiên đấu giá
+    var message = new BidAcceptedMessage(
+        AuctionId: bid.AuctionId,
+        BidId: bid.Id,
+        BidderName: bid.BidderName,
+        CurrentPrice: bid.BidAmount,
+        CreatedAt: bid.CreatedAt);
 
-    if (string.IsNullOrWhiteSpace(request.BidderName) || request.BidAmount <= auction.CurrentPrice)
-    {
-        return Results.BadRequest(new ApiError("INVALID_BID", "Thiếu tên người trả giá hoặc mức giá chưa cao hơn giá hiện tại."));
-    }
-
-    var bid = new BidDto(
-        Id: Guid.NewGuid(),
-        AuctionId: id,
-        BidderName: request.BidderName.Trim(),
-        BidAmount: request.BidAmount,
-        Status: "received",
-        CreatedAt: DateTimeOffset.UtcNow);
-
-    bids.Add(bid);
-
-    // Cập nhật giá hiện tại của phiên đấu giá trong bộ nhớ
-    auctions[auctionIndex] = auction with { CurrentPrice = request.BidAmount };
+    await hubContext.Clients
+        .Group(AuctionGroups.ForAuction(id))
+        .SendAsync("BidAccepted", message);
 
     return Results.Created($"/auctions/{id}/bids", bid);
 });
 
-// 5. GET /auctions/{id}/bids: Lấy lịch sử các lượt trả giá của một phiên đấu giá
+// 5. GET /auctions/{id}/bids: Tra cứu lịch sử lượt trả giá của một phiên đấu giá
 app.MapGet("/auctions/{id:int}/bids", (int id) =>
 {
-    var auction = auctions.FirstOrDefault(item => item.Id == id);
-    if (auction is null)
+    lock (dataLock)
     {
-        return Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."));
-    }
+        var auction = auctions.FirstOrDefault(item => item.Id == id);
+        if (auction is null)
+        {
+            return Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."));
+        }
 
-    var auctionBids = bids.Where(item => item.AuctionId == id).ToList();
-    return Results.Ok(auctionBids);
+        var auctionBids = bids.Where(item => item.AuctionId == id).ToList();
+        return Results.Ok(auctionBids);
+    }
 });
+
+// Ánh xạ tuyến SignalR Hub cho hệ thống đấu giá
+app.MapHub<AuctionHub>("/hubs/auctions");
 
 app.Run();
 
-// Các DTO định nghĩa hợp đồng dữ liệu RESTful API
+// SignalR Hub quản lý việc tham gia theo dõi phiên đấu giá theo nhóm
+sealed class AuctionHub : Hub
+{
+    public Task WatchAuction(int auctionId)
+    {
+        return Groups.AddToGroupAsync(
+            Context.ConnectionId,
+            AuctionGroups.ForAuction(auctionId));
+    }
+}
+
+static class AuctionGroups
+{
+    public static string ForAuction(int auctionId) => $"auction:{auctionId}";
+}
+
+// Các DTO trao đổi qua REST API và thông điệp SignalR
 record AuctionDto(
     int Id,
     string ProductName,
     decimal CurrentPrice,
+    string? CurrentBidder,
     DateTimeOffset StartTime,
     DateTimeOffset EndTime,
     bool IsOpen);
@@ -128,6 +195,13 @@ record BidDto(
     string BidderName,
     decimal BidAmount,
     string Status,
+    DateTimeOffset CreatedAt);
+
+record BidAcceptedMessage(
+    int AuctionId,
+    Guid BidId,
+    string BidderName,
+    decimal CurrentPrice,
     DateTimeOffset CreatedAt);
 
 record ApiError(

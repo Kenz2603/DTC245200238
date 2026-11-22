@@ -1,49 +1,59 @@
 ﻿using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using Microsoft.AspNetCore.SignalR.Client;
 
 Console.OutputEncoding = Encoding.UTF8;
 
-var apiBaseUrl = args.Length > 0 ? args[0] : "http://localhost:5000";
+var apiBaseUrl = args.Length > 0 ? args[0].TrimEnd('/') : "http://localhost:5000";
 
 using var http = new HttpClient
 {
     BaseAddress = new Uri(apiBaseUrl)
 };
 
-// Bước 1: Lấy danh sách phiên đấu giá đang mở (GET /auctions)
+// 1. Thiết lập kết nối SignalR tới AuctionHub
+await using var connection = new HubConnectionBuilder()
+    .WithUrl($"{apiBaseUrl}/hubs/auctions")
+    .WithAutomaticReconnect()
+    .Build();
+
+var bidAcceptedNotification = new TaskCompletionSource();
+
+// Đăng ký hàm xử lý khi AuctionHub đẩy sự kiện BidAccepted về
+connection.On<BidAcceptedMessage>("BidAccepted", message =>
+{
+    Console.WriteLine(
+        $"[SignalR] Phiên #{message.AuctionId} có giá mới: {message.CurrentPrice:N0} VNĐ bởi {message.BidderName} lúc {message.CreatedAt.ToLocalTime():HH:mm:ss}");
+    bidAcceptedNotification.TrySetResult();
+});
+
+await connection.StartAsync();
+Console.WriteLine("Đã kết nối SignalR tới AuctionHub.");
+
+// 2. Gọi REST API lấy danh sách phiên đấu giá đang mở
 var auctions = await http.GetFromJsonAsync<List<AuctionDto>>("/auctions");
-
-Console.WriteLine("Danh sách phiên đấu giá đang mở:");
-foreach (var auction in auctions ?? [])
+var selectedAuction = auctions?.FirstOrDefault(a => a.IsOpen);
+if (selectedAuction is null)
 {
-    Console.WriteLine($"- [{auction.Id}] {auction.ProductName} (Giá hiện tại: {auction.CurrentPrice:N0} VNĐ)");
-}
-
-// Bước 2: Tạo một phiên đấu giá mới (POST /auctions) và kiểm tra StatusCode
-var createAuctionRequest = new CreateAuctionRequest(
-    ProductName: "Chuột Gaming Không Dây",
-    StartingPrice: 900000m,
-    DurationMinutes: 60);
-
-var createAuctionResponse = await http.PostAsJsonAsync("/auctions", createAuctionRequest);
-if (createAuctionResponse.StatusCode != HttpStatusCode.Created)
-{
-    await PrintApiErrorAsync(createAuctionResponse);
+    Console.WriteLine("Không có phiên đấu giá nào đang mở.");
     return;
 }
 
-var createdAuction = await createAuctionResponse.Content.ReadFromJsonAsync<AuctionDto>();
-Console.WriteLine($"\nĐã tạo phiên đấu giá mới: [{createdAuction?.Id}] {createdAuction?.ProductName} - Giá khởi điểm: {createdAuction?.CurrentPrice:N0} VNĐ");
+Console.WriteLine($"Chọn theo dõi phiên đấu giá: [{selectedAuction.Id}] {selectedAuction.ProductName} (Giá hiện tại: {selectedAuction.CurrentPrice:N0} VNĐ)");
 
-// Bước 3: Gửi một lượt trả giá hợp lệ cho phiên đấu giá số 1 (POST /auctions/1/bids)
-var selectedAuctionId = auctions?.FirstOrDefault()?.Id ?? 1;
+// 3. Tham gia nhóm theo dõi phiên đấu giá trên SignalR Hub
+await connection.InvokeAsync("WatchAuction", selectedAuction.Id);
+Console.WriteLine($"Đã đăng ký theo dõi phiên đấu giá #{selectedAuction.Id} qua SignalR.");
+
+// 4. Gửi mức giá mới qua REST API
+var newBidAmount = selectedAuction.CurrentPrice + 200000m;
 var createBidRequest = new CreateBidRequest(
     BidderName: "NguyenVanKien",
-    BidAmount: 1700000m);
+    BidAmount: newBidAmount);
 
 var createBidResponse = await http.PostAsJsonAsync(
-    $"/auctions/{selectedAuctionId}/bids",
+    $"/auctions/{selectedAuction.Id}/bids",
     createBidRequest);
 
 if (createBidResponse.StatusCode != HttpStatusCode.Created)
@@ -53,50 +63,38 @@ if (createBidResponse.StatusCode != HttpStatusCode.Created)
 }
 
 var createdBid = await createBidResponse.Content.ReadFromJsonAsync<BidDto>();
-Console.WriteLine($"\nĐã tạo lượt trả giá: {createdBid?.Id}");
-Console.WriteLine($"Trạng thái ban đầu: {createdBid?.Status}");
+Console.WriteLine($"Đã gửi lượt trả giá qua REST: {createdBid?.Id} ({createdBid?.BidAmount:N0} VNĐ - Trạng thái: {createdBid?.Status})");
+Console.WriteLine("Đang chờ thông báo thời gian thực từ AuctionHub...");
 
-// Bước 4: Đọc lại chi tiết phiên đấu giá và lịch sử lượt trả giá (GET /auctions/{id} và GET /auctions/{id}/bids)
-var auctionDetail = await http.GetFromJsonAsync<AuctionDto>($"/auctions/{selectedAuctionId}");
-Console.WriteLine($"Đọc lại phiên đấu giá [{auctionDetail?.Id}]: {auctionDetail?.ProductName} - Giá mới nhất: {auctionDetail?.CurrentPrice:N0} VNĐ");
+// Chờ thông báo SignalR (tối đa 5 giây)
+var completed = await Task.WhenAny(
+    bidAcceptedNotification.Task,
+    Task.Delay(TimeSpan.FromSeconds(5)));
 
-var bidHistory = await http.GetFromJsonAsync<List<BidDto>>($"/auctions/{selectedAuctionId}/bids");
-Console.WriteLine($"Số lượt trả giá ghi nhận cho phiên [{selectedAuctionId}]: {bidHistory?.Count ?? 0}");
-
-// Bước 5: Cố ý gửi yêu cầu trả giá sai (tên rỗng, mức giá thấp hơn giá hiện tại) để quan sát lỗi 400 BadRequest
-var invalidResponse = await http.PostAsJsonAsync(
-    $"/auctions/{selectedAuctionId}/bids",
-    new CreateBidRequest(BidderName: "", BidAmount: 100000m));
-
-Console.WriteLine();
-Console.WriteLine($"Thử gửi request lỗi: {(int)invalidResponse.StatusCode} {invalidResponse.StatusCode}");
-await PrintApiErrorAsync(invalidResponse);
-
-// Hàm dùng chung để đọc và in ApiError khi phản hồi không thành công
-static async Task PrintApiErrorAsync(HttpResponseMessage response)
+if (completed != bidAcceptedNotification.Task)
 {
-    if (response.IsSuccessStatusCode)
-    {
-        return;
-    }
-
-    var error = await response.Content.ReadFromJsonAsync<ApiError>();
-    Console.WriteLine($"{error?.Code}: {error?.Message}");
+    Console.WriteLine("Quá thời gian chờ thông báo BidAccepted từ SignalR.");
 }
 
-// Các DTO khớp với hợp đồng RESTful API của máy chủ
+// 5. Đọc lại chi tiết phiên đấu giá qua REST để đối chiếu
+var latestAuction = await http.GetFromJsonAsync<AuctionDto>($"/auctions/{selectedAuction.Id}");
+Console.WriteLine($"Đọc lại bằng REST -> Giá hiện tại: {latestAuction?.CurrentPrice:N0} VNĐ | Người dẫn đầu: {latestAuction?.CurrentBidder}");
+
+static async Task PrintApiErrorAsync(HttpResponseMessage response)
+{
+    var error = await response.Content.ReadFromJsonAsync<ApiError>();
+    Console.WriteLine($"{(int)response.StatusCode} {response.StatusCode}: {error?.Code} - {error?.Message}");
+}
+
+// Các DTO khớp với hợp đồng REST và SignalR của máy chủ
 record AuctionDto(
     int Id,
     string ProductName,
     decimal CurrentPrice,
+    string? CurrentBidder,
     DateTimeOffset StartTime,
     DateTimeOffset EndTime,
     bool IsOpen);
-
-record CreateAuctionRequest(
-    string ProductName,
-    decimal StartingPrice,
-    int DurationMinutes);
 
 record CreateBidRequest(
     string BidderName,
@@ -108,6 +106,13 @@ record BidDto(
     string BidderName,
     decimal BidAmount,
     string Status,
+    DateTimeOffset CreatedAt);
+
+record BidAcceptedMessage(
+    int AuctionId,
+    Guid BidId,
+    string BidderName,
+    decimal CurrentPrice,
     DateTimeOffset CreatedAt);
 
 record ApiError(

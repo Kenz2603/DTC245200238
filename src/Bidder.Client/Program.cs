@@ -1,6 +1,7 @@
 ﻿using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 
 Console.OutputEncoding = Encoding.UTF8;
@@ -20,7 +21,6 @@ await using var connection = new HubConnectionBuilder()
 
 var bidAcceptedNotification = new TaskCompletionSource();
 
-// Đăng ký hàm xử lý khi AuctionHub đẩy sự kiện BidAccepted về
 connection.On<BidAcceptedMessage>("BidAccepted", message =>
 {
     Console.WriteLine(
@@ -44,13 +44,11 @@ Console.WriteLine($"Chọn theo dõi phiên đấu giá: [{selectedAuction.Id}] 
 
 // 3. Tham gia nhóm theo dõi phiên đấu giá trên SignalR Hub
 await connection.InvokeAsync("WatchAuction", selectedAuction.Id);
-Console.WriteLine($"Đã đăng ký theo dõi phiên đấu giá #{selectedAuction.Id} qua SignalR.");
 
 // 4. Gửi mức giá mới qua REST API
-var newBidAmount = selectedAuction.CurrentPrice + 200000m;
 var createBidRequest = new CreateBidRequest(
     BidderName: "NguyenVanKien",
-    BidAmount: newBidAmount);
+    BidAmount: selectedAuction.CurrentPrice + 200000m);
 
 var createBidResponse = await http.PostAsJsonAsync(
     $"/auctions/{selectedAuction.Id}/bids",
@@ -63,22 +61,75 @@ if (createBidResponse.StatusCode != HttpStatusCode.Created)
 }
 
 var createdBid = await createBidResponse.Content.ReadFromJsonAsync<BidDto>();
-Console.WriteLine($"Đã gửi lượt trả giá qua REST: {createdBid?.Id} ({createdBid?.BidAmount:N0} VNĐ - Trạng thái: {createdBid?.Status})");
-Console.WriteLine("Đang chờ thông báo thời gian thực từ AuctionHub...");
+Console.WriteLine($"Đã gửi lượt trả giá qua REST: {createdBid?.Id} ({createdBid?.BidAmount:N0} VNĐ)");
 
-// Chờ thông báo SignalR (tối đa 5 giây)
-var completed = await Task.WhenAny(
+await Task.WhenAny(
     bidAcceptedNotification.Task,
     Task.Delay(TimeSpan.FromSeconds(5)));
 
-if (completed != bidAcceptedNotification.Task)
-{
-    Console.WriteLine("Quá thời gian chờ thông báo BidAccepted từ SignalR.");
+// 5. Chương 4: Gửi các truy vấn GraphQL chọn trường linh hoạt tới POST /graphql
+var compactQuery = """
+query {
+  auctions {
+    id
+    productName
+    currentPrice
+    isOpen
+  }
 }
+""";
 
-// 5. Đọc lại chi tiết phiên đấu giá qua REST để đối chiếu
-var latestAuction = await http.GetFromJsonAsync<AuctionDto>($"/auctions/{selectedAuction.Id}");
-Console.WriteLine($"Đọc lại bằng REST -> Giá hiện tại: {latestAuction?.CurrentPrice:N0} VNĐ | Người dẫn đầu: {latestAuction?.CurrentBidder}");
+var dashboardQuery = """
+query {
+  auctions {
+    id
+    productName
+    currentPrice
+    currentBidder
+    endTime
+    bidCount
+  }
+}
+""";
+
+var invalidFieldQuery = """
+query {
+  auctions {
+    id
+    secretField
+  }
+}
+""";
+
+await SendGraphqlQueryAsync(http, "GraphQL 1 - Truy vấn gọn cho danh sách phiên đấu giá", compactQuery);
+await SendGraphqlQueryAsync(http, "GraphQL 2 - Truy vấn tổng hợp (có người dẫn đầu và số lượt trả giá)", dashboardQuery);
+await SendGraphqlQueryAsync(http, "GraphQL 3 - Thử truy vấn trường không hỗ trợ (400 BadRequest)", invalidFieldQuery);
+
+static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)
+{
+    Console.WriteLine();
+    Console.WriteLine(title);
+    Console.WriteLine(new string('-', title.Length));
+
+    var response = await http.PostAsJsonAsync("/graphql", new GraphqlRequest(query));
+    var body = await response.Content.ReadFromJsonAsync<GraphqlResponse>();
+
+    if (!response.IsSuccessStatusCode)
+    {
+        Console.WriteLine($"Lỗi {(int)response.StatusCode} {response.StatusCode}: {string.Join(", ", body?.Errors ?? [])}");
+        return;
+    }
+
+    var formattedJson = JsonSerializer.Serialize(
+        body?.Data,
+        new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
+
+    Console.WriteLine(formattedJson);
+}
 
 static async Task PrintApiErrorAsync(HttpResponseMessage response)
 {
@@ -86,7 +137,7 @@ static async Task PrintApiErrorAsync(HttpResponseMessage response)
     Console.WriteLine($"{(int)response.StatusCode} {response.StatusCode}: {error?.Code} - {error?.Message}");
 }
 
-// Các DTO khớp với hợp đồng REST và SignalR của máy chủ
+// Các DTO trao đổi qua REST, SignalR và GraphQL
 record AuctionDto(
     int Id,
     string ProductName,
@@ -118,3 +169,9 @@ record BidAcceptedMessage(
 record ApiError(
     string Code,
     string Message);
+
+record GraphqlRequest(string Query);
+
+record GraphqlResponse(
+    JsonElement? Data,
+    string[]? Errors);

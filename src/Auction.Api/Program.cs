@@ -7,7 +7,7 @@ var app = builder.Build();
 
 var now = DateTimeOffset.UtcNow;
 
-// Lưu trữ tạm trong bộ nhớ và khóa đồng bộ (lock) theo kỹ thuật Chương 3
+// Lưu trữ tạm trong bộ nhớ và khóa đồng bộ (lock)
 var auctions = new List<AuctionDto>
 {
     new(1, "Bàn phím cơ Custom", 1500000m, null, now.AddHours(-1), now.AddHours(2), true),
@@ -17,11 +17,29 @@ var auctions = new List<AuctionDto>
 var bids = new List<BidDto>();
 var dataLock = new object();
 
+// Khởi tạo bộ thực thi truy vấn GraphQL tối giản đọc dữ liệu hiện tại của hệ thống đấu giá
+var graphqlExecutor = new SimpleGraphqlExecutor(
+    getAuctions: () =>
+    {
+        lock (dataLock)
+        {
+            return auctions.ToList();
+        }
+    },
+    getBids: () =>
+    {
+        lock (dataLock)
+        {
+            return bids.ToList();
+        }
+    });
+
 // Kiểm tra trạng thái hoạt động của dịch vụ
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Auction.Api",
-    status = "running"
+    status = "running",
+    graphqlEndpoint = "/graphql"
 }));
 
 // 1. GET /auctions: Lấy danh sách phiên đấu giá
@@ -110,7 +128,6 @@ app.MapPost("/auctions/{id:int}/bids", async (
 
         bids.Add(bid);
 
-        // Cập nhật giá hiện tại và người trả giá dẫn đầu
         auctions[auctionIndex] = auction with
         {
             CurrentPrice = bid.BidAmount,
@@ -118,7 +135,6 @@ app.MapPost("/auctions/{id:int}/bids", async (
         };
     }
 
-    // Đẩy thông điệp BidAccepted theo thời gian thực tới nhóm máy khách đang theo dõi phiên đấu giá
     var message = new BidAcceptedMessage(
         AuctionId: bid.AuctionId,
         BidId: bid.Id,
@@ -147,6 +163,15 @@ app.MapGet("/auctions/{id:int}/bids", (int id) =>
         var auctionBids = bids.Where(item => item.AuctionId == id).ToList();
         return Results.Ok(auctionBids);
     }
+});
+
+// 6. POST /graphql: Điểm cuối GraphQL cho phép truy vấn linh hoạt theo trường
+app.MapPost("/graphql", (GraphqlRequest request) =>
+{
+    var response = graphqlExecutor.Execute(request.Query);
+    return response.HasErrors
+        ? Results.BadRequest(response)
+        : Results.Ok(response);
 });
 
 // Ánh xạ tuyến SignalR Hub cho hệ thống đấu giá

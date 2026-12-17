@@ -1,0 +1,25 @@
+﻿syntax = "proto3";
+
+option csharp_namespace = "OnlineAuction.Grpc";
+
+package auction.validation;
+
+service BidValidationService {
+  rpc ValidateBid (ValidateBidRequest) returns (ValidateBidReply);
+}
+
+message ValidateBidRequest {
+  int32 auction_id = 1;
+  string bidder_name = 2;
+  double bid_amount = 3;
+  double current_price = 4;
+  bool is_open = 5;
+  int64 end_time_unix_ms = 6;
+}
+
+message ValidateBidReply {
+  bool is_valid = 1;
+  string error_code = 2;
+  string message = 3;
+  string validator = 4;
+}

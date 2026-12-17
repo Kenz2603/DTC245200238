@@ -1,7 +1,16 @@
-﻿using Microsoft.AspNetCore.SignalR;
+﻿using Grpc.Core;
+using Grpc.Net.Client;
+using Microsoft.AspNetCore.SignalR;
+using OnlineAuction.Grpc;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSignalR();
+
+// Đăng ký kênh gRPC và Client stub sinh từ bid_validation.proto
+var bidValidationUrl = builder.Configuration["Services:BidValidationUrl"] ?? "http://localhost:5101";
+builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(bidValidationUrl));
+builder.Services.AddSingleton(provider =>
+    new BidValidationService.BidValidationServiceClient(provider.GetRequiredService<GrpcChannel>()));
 
 var app = builder.Build();
 
@@ -17,7 +26,7 @@ var auctions = new List<AuctionDto>
 var bids = new List<BidDto>();
 var dataLock = new object();
 
-// Khởi tạo bộ thực thi truy vấn GraphQL tối giản đọc dữ liệu hiện tại của hệ thống đấu giá
+// Khởi tạo bộ thực thi truy vấn GraphQL tối giản
 var graphqlExecutor = new SimpleGraphqlExecutor(
     getAuctions: () =>
     {
@@ -39,7 +48,8 @@ app.MapGet("/", () => Results.Ok(new
 {
     service = "Auction.Api",
     status = "running",
-    graphqlEndpoint = "/graphql"
+    graphqlEndpoint = "/graphql",
+    bidValidationGrpcUrl = bidValidationUrl
 }));
 
 // 1. GET /auctions: Lấy danh sách phiên đấu giá
@@ -91,14 +101,61 @@ app.MapPost("/auctions", (CreateAuctionRequest request) =>
     return Results.Created($"/auctions/{auction.Id}", auction);
 });
 
-// 4. POST /auctions/{id}/bids: Gửi mức giá mới qua REST API và đẩy cập nhật realtime qua SignalR
+// 4. POST /auctions/{id}/bids: Gọi BidValidation.GrpcService qua gRPC -> lưu lượt trả giá -> đẩy SignalR
 app.MapPost("/auctions/{id:int}/bids", async (
     int id,
     CreateBidRequest request,
-    IHubContext<AuctionHub> hubContext) =>
+    BidValidationService.BidValidationServiceClient validationClient,
+    IHubContext<AuctionHub> hubContext,
+    HttpContext httpContext) =>
 {
-    BidDto bid;
+    AuctionDto? snapshot;
+    lock (dataLock)
+    {
+        snapshot = auctions.FirstOrDefault(item => item.Id == id);
+    }
 
+    if (snapshot is null)
+    {
+        return Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."));
+    }
+
+    // Gọi dịch vụ nội bộ BidValidation.GrpcService kèm deadline và CancellationToken
+    ValidateBidReply validationReply;
+    try
+    {
+        validationReply = await validationClient.ValidateBidAsync(
+            new ValidateBidRequest
+            {
+                AuctionId = snapshot.Id,
+                BidderName = request.BidderName ?? string.Empty,
+                BidAmount = (double)request.BidAmount,
+                CurrentPrice = (double)snapshot.CurrentPrice,
+                IsOpen = snapshot.IsOpen,
+                EndTimeUnixMs = snapshot.EndTime.ToUnixTimeMilliseconds()
+            },
+            deadline: DateTime.UtcNow.AddSeconds(5),
+            cancellationToken: httpContext.RequestAborted);
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded)
+    {
+        return Results.Json(
+            new ApiError("VALIDATION_TIMEOUT", "Dịch vụ kiểm tra lượt trả giá phản hồi quá thời gian."),
+            statusCode: StatusCodes.Status504GatewayTimeout);
+    }
+    catch (RpcException ex)
+    {
+        return Results.Json(
+            new ApiError("VALIDATION_UNAVAILABLE", $"Không thể gọi BidValidation.GrpcService ({ex.StatusCode})."),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    if (!validationReply.IsValid)
+    {
+        return Results.BadRequest(new ApiError(validationReply.ErrorCode, validationReply.Message));
+    }
+
+    BidDto bid;
     lock (dataLock)
     {
         var auctionIndex = auctions.FindIndex(item => item.Id == id);
@@ -107,28 +164,23 @@ app.MapPost("/auctions/{id:int}/bids", async (
             return Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."));
         }
 
-        var auction = auctions[auctionIndex];
-        if (!auction.IsOpen || DateTimeOffset.UtcNow > auction.EndTime)
+        var currentAuction = auctions[auctionIndex];
+        if (request.BidAmount <= currentAuction.CurrentPrice)
         {
-            return Results.BadRequest(new ApiError("AUCTION_CLOSED", "Phiên đấu giá đã đóng."));
-        }
-
-        if (string.IsNullOrWhiteSpace(request.BidderName) || request.BidAmount <= auction.CurrentPrice)
-        {
-            return Results.BadRequest(new ApiError("INVALID_BID", "Thiếu tên người trả giá hoặc mức giá chưa cao hơn giá hiện tại."));
+            return Results.BadRequest(new ApiError("PRICE_CHANGED", "Giá hiện tại đã thay đổi, vui lòng trả mức giá cao hơn."));
         }
 
         bid = new BidDto(
             Id: Guid.NewGuid(),
             AuctionId: id,
-            BidderName: request.BidderName.Trim(),
+            BidderName: request.BidderName!.Trim(),
             BidAmount: request.BidAmount,
             Status: "accepted",
             CreatedAt: DateTimeOffset.UtcNow);
 
         bids.Add(bid);
 
-        auctions[auctionIndex] = auction with
+        auctions[auctionIndex] = currentAuction with
         {
             CurrentPrice = bid.BidAmount,
             CurrentBidder = bid.BidderName

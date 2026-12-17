@@ -1,7 +1,9 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Auction.Api/Auction.Api.csproj" />
+    <Project Path="src/Auction.Contracts/Auction.Contracts.csproj" />
     <Project Path="src/Bidder.Client/Bidder.Client.csproj" />
     <Project Path="src/BidValidation.GrpcService/BidValidation.GrpcService.csproj" />
+    <Project Path="src/Settlement.Worker/Settlement.Worker.csproj" />
   </Folder>
 </Solution>

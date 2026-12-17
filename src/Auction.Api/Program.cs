@@ -1,7 +1,13 @@
-﻿using Grpc.Core;
+﻿using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Auction.Contracts;
+using Grpc.Core;
 using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR;
 using OnlineAuction.Grpc;
+using RabbitMQ.Client;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSignalR();
@@ -11,6 +17,10 @@ var bidValidationUrl = builder.Configuration["Services:BidValidationUrl"] ?? "ht
 builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(bidValidationUrl));
 builder.Services.AddSingleton(provider =>
     new BidValidationService.BidValidationServiceClient(provider.GetRequiredService<GrpcChannel>()));
+
+// Đăng ký kho trạng thái chốt phiên và RabbitMQ Publisher (Chương 6)
+builder.Services.AddSingleton<SettlementStatusStore>();
+builder.Services.AddSingleton<RabbitMqSettlementPublisher>();
 
 var app = builder.Build();
 
@@ -49,7 +59,8 @@ app.MapGet("/", () => Results.Ok(new
     service = "Auction.Api",
     status = "running",
     graphqlEndpoint = "/graphql",
-    bidValidationGrpcUrl = bidValidationUrl
+    bidValidationGrpcUrl = bidValidationUrl,
+    settlementQueue = MessagingNames.SettlementQueue
 }));
 
 // 1. GET /auctions: Lấy danh sách phiên đấu giá
@@ -165,6 +176,11 @@ app.MapPost("/auctions/{id:int}/bids", async (
         }
 
         var currentAuction = auctions[auctionIndex];
+        if (!currentAuction.IsOpen)
+        {
+            return Results.BadRequest(new ApiError("AUCTION_CLOSED", "Phiên đấu giá đã đóng."));
+        }
+
         if (request.BidAmount <= currentAuction.CurrentPrice)
         {
             return Results.BadRequest(new ApiError("PRICE_CHANGED", "Giá hiện tại đã thay đổi, vui lòng trả mức giá cao hơn."));
@@ -217,7 +233,62 @@ app.MapGet("/auctions/{id:int}/bids", (int id) =>
     }
 });
 
-// 6. POST /graphql: Điểm cuối GraphQL cho phép truy vấn linh hoạt theo trường
+// 6. POST /auctions/{id}/close: Đóng phiên và đẩy công việc chốt phiên vào RabbitMQ, trả 202 Accepted
+app.MapPost("/auctions/{id:int}/close", async (
+    int id,
+    SettlementStatusStore settlementStore,
+    RabbitMqSettlementPublisher publisher,
+    CancellationToken cancellationToken) =>
+{
+    SettlementJobMessage job;
+    lock (dataLock)
+    {
+        var auctionIndex = auctions.FindIndex(item => item.Id == id);
+        if (auctionIndex < 0)
+        {
+            return Results.NotFound(new ApiError("AUCTION_NOT_FOUND", "Không tìm thấy phiên đấu giá."));
+        }
+
+        var auction = auctions[auctionIndex];
+        if (!auction.IsOpen)
+        {
+            return Results.BadRequest(new ApiError("AUCTION_ALREADY_CLOSED", "Phiên đấu giá đã được đóng trước đó."));
+        }
+
+        var closedAuction = auction with { IsOpen = false };
+        auctions[auctionIndex] = closedAuction;
+
+        var totalBids = bids.Count(item => item.AuctionId == id);
+        job = new SettlementJobMessage(
+            AuctionId: closedAuction.Id,
+            ProductName: closedAuction.ProductName,
+            FinalPrice: closedAuction.CurrentPrice,
+            WinnerName: closedAuction.CurrentBidder,
+            TotalBids: totalBids,
+            ClosedAt: DateTimeOffset.UtcNow);
+    }
+
+    settlementStore.MarkProcessing(id);
+    await publisher.PublishAsync(job, cancellationToken);
+
+    var statusUrl = $"/auctions/{id}/settlement";
+    return Results.Accepted(
+        statusUrl,
+        new SettlementAcceptedResponse(id, "Processing", statusUrl));
+});
+
+// 7. GET /auctions/{id}/settlement: Tra cứu trạng thái chốt phiên đấu giá
+app.MapGet("/auctions/{id:int}/settlement", (
+    int id,
+    SettlementStatusStore settlementStore) =>
+{
+    var status = settlementStore.GetStatus(id);
+    return status is null
+        ? Results.NotFound(new ApiError("SETTLEMENT_NOT_FOUND", "Phiên đấu giá chưa có yêu cầu chốt phiên."))
+        : Results.Ok(new SettlementStatusResponse(id, status));
+});
+
+// 8. POST /graphql: Điểm cuối GraphQL cho phép truy vấn linh hoạt theo trường
 app.MapPost("/graphql", (GraphqlRequest request) =>
 {
     var response = graphqlExecutor.Execute(request.Query);
@@ -230,6 +301,56 @@ app.MapPost("/graphql", (GraphqlRequest request) =>
 app.MapHub<AuctionHub>("/hubs/auctions");
 
 app.Run();
+
+// Kho lưu trạng thái chốt phiên trong bộ nhớ
+sealed class SettlementStatusStore
+{
+    private readonly ConcurrentDictionary<int, string> _statuses = new();
+
+    public void MarkProcessing(int auctionId) => _statuses[auctionId] = "Processing";
+
+    public string? GetStatus(int auctionId) => _statuses.GetValueOrDefault(auctionId);
+}
+
+// RabbitMQ Producer gửi công việc chốt phiên đấu giá vào hàng đợi bền vững
+sealed class RabbitMqSettlementPublisher(IConfiguration configuration)
+{
+    private readonly string _hostName = configuration["RabbitMq:HostName"] ?? "localhost";
+
+    public async Task PublishAsync(
+        SettlementJobMessage job,
+        CancellationToken cancellationToken)
+    {
+        var factory = new ConnectionFactory { HostName = _hostName };
+
+        await using var connection = await factory.CreateConnectionAsync(cancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
+
+        await channel.QueueDeclareAsync(
+            queue: MessagingNames.SettlementQueue,
+            durable: true,
+            exclusive: false,
+            autoDelete: false,
+            arguments: null,
+            cancellationToken: cancellationToken);
+
+        var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(job));
+        var properties = new BasicProperties
+        {
+            ContentType = "application/json",
+            MessageId = job.AuctionId.ToString(CultureInfo.InvariantCulture),
+            Persistent = true
+        };
+
+        await channel.BasicPublishAsync(
+            exchange: string.Empty,
+            routingKey: MessagingNames.SettlementQueue,
+            mandatory: false,
+            basicProperties: properties,
+            body: body,
+            cancellationToken: cancellationToken);
+    }
+}
 
 // SignalR Hub quản lý việc tham gia theo dõi phiên đấu giá theo nhóm
 sealed class AuctionHub : Hub

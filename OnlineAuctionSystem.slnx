@@ -4,6 +4,8 @@
     <Project Path="src/Auction.Contracts/Auction.Contracts.csproj" />
     <Project Path="src/Bidder.Client/Bidder.Client.csproj" />
     <Project Path="src/BidValidation.GrpcService/BidValidation.GrpcService.csproj" />
+    <Project Path="src/Notification.Api/Notification.Api.csproj" />
+    <Project Path="src/Realtime.Client/Realtime.Client.csproj" />
     <Project Path="src/Settlement.Worker/Settlement.Worker.csproj" />
   </Folder>
 </Solution>
